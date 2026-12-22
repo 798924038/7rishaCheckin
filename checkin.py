@@ -2,12 +2,18 @@
 7risha.com 每日任务奖励自动领取脚本
 
 站点形态：WordPress + LightSNS 主题
-签到形式：POST /wp-content/themes/LightSNS/module/action/task.php
+签到形式：POST /wp-content/themes/LightSNS/module/action/sign.php
+         表单 sign=1&ticket=&randstr=
+签到宝箱：GET /sign 页面解析本月签到天数与宝箱状态，
+         POST /wp-content/themes/LightSNS/module/action/sign-treasure.php
+         表单 number=<宝箱序号，0 起>
+任务领取：POST /wp-content/themes/LightSNS/module/action/task.php
          表单 task_id=taskXXX&type=day
 登录态：Cookie 中的 wordpress_logged_in_<hash>
 """
 
 import os
+import re
 import sys
 import time
 from collections import OrderedDict
@@ -36,6 +42,8 @@ class Endpoint(Enum):
 
     HOME = "/"
     SIGN = "/wp-content/themes/LightSNS/module/action/sign.php"
+    SIGN_PAGE = "/sign"
+    TREASURE = "/wp-content/themes/LightSNS/module/action/sign-treasure.php"
     TASK = "/wp-content/themes/LightSNS/module/action/task.php"
 
 
@@ -49,6 +57,7 @@ class LogEmoji:
     WAIT = "⏳"
     SIGN = "📝"
     TASK = "🎯"
+    CHEST = "🎁"
     START = "🚀"
     END = "🏁"
     COOKIE = "🍪"
@@ -64,7 +73,7 @@ def log_method(func):
     @wraps(func)
     def wrapper(self, *args, **kwargs):
         method_name = func.__name__
-        emoji = {"claim_task": LogEmoji.TASK, "sign": LogEmoji.SIGN, "warmup": LogEmoji.SITE}.get(method_name, LogEmoji.INFO)
+        emoji = {"claim_task": LogEmoji.TASK, "claim_treasure": LogEmoji.CHEST, "sign": LogEmoji.SIGN, "warmup": LogEmoji.SITE}.get(method_name, LogEmoji.INFO)
         try:
             return func(self, *args, **kwargs)
         except Exception as e:
@@ -73,6 +82,9 @@ def log_method(func):
             if method_name == "claim_task":
                 task_id = args[0] if args else kwargs.get("task_id", "unknown")
                 return self._fail_result(str(task_id), f"执行失败: {e}")
+            if method_name == "claim_treasure":
+                label = args[1] if len(args) > 1 else kwargs.get("label", "宝箱")
+                return self._fail_result(str(label), f"执行失败: {e}")
             if method_name == "sign":
                 return self._fail_result("", f"执行失败: {e}", "签到失败")
             if method_name == "warmup":
@@ -113,6 +125,9 @@ class Config:
     """是否先执行每日签到（sign.php），签到会写入累计天数"""
     SIGN_ENABLED = True
 
+    """是否检查并领取签到宝箱（按本月签到天数判定，达标且未领取的才领）"""
+    CHEST_ENABLED = True
+
     """两个每日任务，固定领取，不做配置化"""
     TASKS = ["task007", "task009"]
 
@@ -130,6 +145,7 @@ class Config:
         self.serverchan_key: str = ""
         self.cookies_list: List[str] = []
         self.sign_enabled: bool = self.SIGN_ENABLED
+        self.chest_enabled: bool = self.CHEST_ENABLED
         self.tasks: List[str] = list(self.TASKS)
         self.task_type: str = self.TASK_TYPE
         self.action_interval: int = self.ACTION_INTERVAL
@@ -172,7 +188,13 @@ class Config:
 
         logger.info(f"{LogEmoji.INFO} 站点: {self.DOMAIN}")
         logger.info(f"{LogEmoji.INFO} 共加载了 {len(self.cookies_list)} 个 Cookie。")
-        logger.info(f"{LogEmoji.INFO} 动作顺序: {'签到, ' if self.sign_enabled else ''}{', '.join(self.tasks)}，间隔 {self.action_interval} 秒")
+        order = []
+        if self.sign_enabled:
+            order.append("签到")
+        if self.chest_enabled:
+            order.append("宝箱")
+        order.extend(self.tasks)
+        logger.info(f"{LogEmoji.INFO} 动作顺序: {', '.join(order)}，间隔 {self.action_interval} 秒")
         logger.info(f"{LogEmoji.INFO} {self.ENV_PUSH_KEY} {'已设置' if push_key_env else '未设置'}，{self.ENV_SERVERCHAN_KEY} {'已设置' if serverchan_key_env else '未设置'}。")
         logger.info(f"{LogEmoji.INFO} 当前 {self.ENV_VERBOSE}: {self.verbose}。")
 
@@ -182,6 +204,13 @@ class API:
 
     SIGN_URL = Endpoint.SIGN.value
     TASK_URL = Endpoint.TASK.value
+    SIGN_PAGE_URL = Endpoint.SIGN_PAGE.value
+    TREASURE_URL = Endpoint.TREASURE.value
+
+    """签到页 HTML 解析规则：本月签到天数、宝箱区域、单个宝箱（class / data-day / data-i）"""
+    MONTH_DAYS_RE = re.compile(r'jinsom-sign-page-month-days.*?<span>\s*(\d+)\s*</span>', re.S)
+    CHEST_BOX_RE = re.compile(r'<section[^>]*class="[^"]*\bqh-sign-box\b[^"]*"[^>]*>(.*?)</section>', re.S)
+    CHEST_ITEM_RE = re.compile(r'<li[^>]*class="([^"]*)"[^>]*data-day="(\d+)"[^>]*data-i="(\d+)"', re.S)
 
     """成功返回码（该站点 1 = 成功，与 GLaDOS 的 0 不同）"""
     SUCCESS_CODES = (1,)
@@ -354,6 +383,52 @@ class API:
             return self._fail_result(task_id, "响应解析失败")
         return self._parse_claim(task_id, raw)
 
+    def fetch_sign_page(self) -> Optional[str]:
+        """拉取签到页 HTML（本月签到天数与宝箱状态都直接渲染在页面里）"""
+        response = self._make_request(self.SIGN_PAGE_URL, "GET")
+        if response is None:
+            return None
+        return response.text
+
+    @classmethod
+    def parse_sign_page(cls, html: str) -> Optional[Tuple[int, List[Dict[str, object]]]]:
+        """从签到页 HTML 解析本月签到天数与宝箱状态
+
+        宝箱节点的 class 决定状态：is-done 已领取、is-ready 达标待领、is-locked 未达标。
+        返回 (本月签到天数, [{"day": 3, "index": 0, "claimed": True}, ...])，解析不到返回 None。
+        """
+        month_match = cls.MONTH_DAYS_RE.search(html)
+        box_match = cls.CHEST_BOX_RE.search(html)
+        if not month_match or not box_match:
+            return None
+
+        chests: List[Dict[str, object]] = []
+        for item in cls.CHEST_ITEM_RE.finditer(box_match.group(1)):
+            classes = item.group(1).split()
+            chests.append(
+                {
+                    "day": int(item.group(2)),
+                    "index": int(item.group(3)),
+                    "claimed": "is-done" in classes,
+                }
+            )
+        if not chests:
+            return None
+        return int(month_match.group(1)), chests
+
+    @log_method
+    def claim_treasure(self, number: int, label: str = "宝箱") -> Dict[str, object]:
+        """领取签到宝箱（number 即页面上的 data-i，0 起）"""
+        data = {"number": str(number)}
+        response = self._make_request(self.TREASURE_URL, "POST", data)
+        if response is None:
+            return self._fail_result(label, "网络请求失败")
+
+        raw = self._load_json(response, label)
+        if raw is None:
+            return self._fail_result(label, "响应解析失败")
+        return self._parse_treasure(label, raw)
+
     def _load_json(self, response: requests.Response, tag: str) -> Optional[Dict]:
         """解析 JSON 响应，失败返回 None"""
         try:
@@ -469,6 +544,34 @@ class API:
         self._log("warning", LogEmoji.WARNING, f"{task_id} 领取失败(code={code})：{message}", force=True)
         return self._result(task_id, "领取失败", self._short_message("领取失败", message, ClaimStatus.FAILURE), ClaimStatus.FAILURE)
 
+    def _parse_treasure(self, label: str, raw: Dict) -> Dict[str, object]:
+        """解析宝箱领取响应
+
+        成功示例：{"code":1,"content":"<领取成功弹窗 HTML>"}，失败时带 msg。
+        奖励内容不参与展示，只取 code 与 msg。
+        """
+        code = raw.get("code")
+        message = str(raw.get("msg") or raw.get("message") or "")
+
+        self._log("info", LogEmoji.INFO, f"{label} 原始响应: {raw}")
+
+        if code in self.SUCCESS_CODES:
+            self._log("info", LogEmoji.SUCCESS, f"{label} 领取成功")
+            return self._result(label, "领取成功", "", ClaimStatus.SUCCESS)
+
+        failure = self._failure_status(message)
+        if failure:
+            status, _ = failure
+            self._log("error", LogEmoji.ERROR, f"{label} {status}(code={code})：{message}", force=True)
+            return self._result(label, status, "", ClaimStatus.FAILURE, True)
+
+        if any(keyword in message for keyword in self.REPEAT_KEYWORDS):
+            self._log("info", LogEmoji.REPEAT, f"{label} 已领取 · {message}", force=True)
+            return self._result(label, "重复领取", "已领取", ClaimStatus.REPEAT)
+
+        self._log("warning", LogEmoji.WARNING, f"{label} 领取失败(code={code})：{message}", force=True)
+        return self._result(label, "领取失败", self._short_message("领取失败", message, ClaimStatus.FAILURE), ClaimStatus.FAILURE)
+
 
 @dataclass()
 class ActionResult:
@@ -499,6 +602,9 @@ def render_payload(payload: dict, line_sep: str = "\n") -> str:
     note = payload.get("note")
     if note:
         lines.append(note)
+    for extra in payload.get("notes") or []:
+        if extra:
+            lines.append(extra)
     return line_sep.join(lines)
 
 
@@ -619,18 +725,23 @@ class PushService:
 class Checker:
     """任务领取调度"""
 
+    """会话级失败状态：出现后不再打后续请求"""
+    SESSION_ERROR_STATUSES = ("登录失效", "请求被拒")
+
     def __init__(self, config: Config):
         self.config = config
-        self.results: List[ClaimResult] = []
+        self.results: List[ActionResult] = []
         # 任一账号出现会话级失败（登录失效 / 请求被拒 / 缺登录字段）即置位，用于在推送里追加提醒
         self.session_expired: bool = False
+        # 各账号的本月签到天数（key 为账号序号），只用于推送里的一行展示
+        self.month_days: Dict[int, int] = {}
 
     def _log(self, cookie_idx: int, task: str, emoji: str, message: str, force: bool = False) -> None:
         if self.config.verbose or force:
             logger.info(f"{LogEmoji.COOKIE}[{cookie_idx}] {LogEmoji.TASK}[{task}] {emoji} {message}")
 
     def checkin_all(self) -> None:
-        """遍历所有账号，按顺序执行签到与任务领取"""
+        """遍历所有账号，按顺序执行签到、宝箱领取与任务领取"""
         cookie_count = len(self.config.cookies_list)
         actions = self._actions()
         logger.info(f"{LogEmoji.INFO} 共 {cookie_count} 个账号, {len(actions)} 个动作")
@@ -648,23 +759,17 @@ class Checker:
                     continue
 
                 for action_index, (kind, key) in enumerate(actions, 1):
-                    label = "签到" if kind == "sign" else key
-                    emoji = LogEmoji.SIGN if kind == "sign" else LogEmoji.TASK
+                    label = self._action_label(kind, key)
+                    emoji = {"sign": LogEmoji.SIGN, "treasure": LogEmoji.CHEST}.get(kind, LogEmoji.TASK)
                     logger.info(f"{LogEmoji.INFO} ----- 账号 {cookie_idx} · {emoji}[{label}] -----")
 
-                    raw = api.sign() if kind == "sign" else api.claim_task(key, self.config.task_type)
-                    result = ActionResult(
-                        cookie_index=cookie_idx,
-                        name=str(raw["name"]),
-                        status=str(raw["status"]),
-                        message=str(raw["message"]),
-                        code=raw["code"],
-                    )
-                    self.results.append(result)
-                    self._report(result)
+                    results = self._run_action(api, kind, key, cookie_idx)
+                    for result in results:
+                        self.results.append(result)
+                        self._report(result)
 
                     # 登录态一旦失效，后续动作不必再打请求
-                    if raw.get("auth_error"):
+                    if any(result.status in self.SESSION_ERROR_STATUSES for result in results):
                         self.session_expired = True
                         self._log(cookie_idx, label, LogEmoji.SKIP, "登录态失效，跳过该账号剩余动作", force=True)
                         break
@@ -681,12 +786,75 @@ class Checker:
                         time.sleep(self.config.action_interval)
 
     def _actions(self) -> List[Tuple[str, str]]:
-        """按顺序返回待执行动作：签到 → 各任务"""
+        """按顺序返回待执行动作：签到 → 宝箱 → 各任务"""
         actions: List[Tuple[str, str]] = []
         if self.config.sign_enabled:
             actions.append(("sign", "签到"))
+        if getattr(self.config, "chest_enabled", True):
+            actions.append(("treasure", "宝箱"))
         actions.extend(("task", task_id) for task_id in self.config.tasks)
         return actions
+
+    @staticmethod
+    def _action_label(kind: str, key: str) -> str:
+        if kind == "sign":
+            return "签到"
+        if kind == "treasure":
+            return "宝箱"
+        return key
+
+    def _run_action(self, api: API, kind: str, key: str, cookie_idx: int) -> List[ActionResult]:
+        """执行单个动作，返回它产生的结果（宝箱可能一次产出多条）"""
+        if kind == "sign":
+            return [self._to_result(api.sign(), cookie_idx)]
+        if kind == "treasure":
+            return self._run_treasure(api, cookie_idx)
+        return [self._to_result(api.claim_task(key, self.config.task_type), cookie_idx)]
+
+    @staticmethod
+    def _to_result(raw: Dict[str, object], cookie_idx: int) -> ActionResult:
+        return ActionResult(
+            cookie_index=cookie_idx,
+            name=str(raw["name"]),
+            status=str(raw["status"]),
+            message=str(raw["message"]),
+            code=raw["code"],
+        )
+
+    def _run_treasure(self, api: API, cookie_idx: int) -> List[ActionResult]:
+        """读取本月签到天数，把已达标且未领取的宝箱逐个领掉
+
+        页面上的宝箱状态：is-done 已领取、is-ready 达标待领、is-locked 未达标。
+        是否可领以「本月签到天数 >= 宝箱天数」为准，避免页面状态滞后导致漏领。
+        """
+        page = api.fetch_sign_page()
+        if page is None:
+            self._log(cookie_idx, "宝箱", LogEmoji.WARNING, "签到页获取失败", force=True)
+            return [ActionResult(cookie_idx, "宝箱", status="宝箱检查失败", message="签到页获取失败")]
+
+        parsed = API.parse_sign_page(page)
+        if parsed is None:
+            self._log(cookie_idx, "宝箱", LogEmoji.WARNING, "签到页未解析到签到模块", force=True)
+            return [ActionResult(cookie_idx, "宝箱", status="宝箱检查失败", message="未找到签到模块")]
+
+        month_days, chests = parsed
+        self.month_days[cookie_idx] = month_days
+        self._log(cookie_idx, "宝箱", LogEmoji.CHEST, f"本月签到 {month_days} 天，宝箱共 {len(chests)} 个", force=True)
+
+        pending = [chest for chest in chests if not chest["claimed"] and month_days >= chest["day"]]
+        if not pending:
+            self._log(cookie_idx, "宝箱", LogEmoji.SKIP, "暂无可领取宝箱", force=True)
+            return []
+
+        results: List[ActionResult] = []
+        for pos, chest in enumerate(pending):
+            label = f"宝箱{chest['day']}天"
+            result = self._to_result(api.claim_treasure(chest["index"], label), cookie_idx)
+            results.append(result)
+            # 多个宝箱之间同样留出间隔
+            if pos < len(pending) - 1 and self.config.action_interval > 0:
+                time.sleep(self.config.action_interval)
+        return results
 
     def _report(self, result: ActionResult) -> None:
         label = result.name or "签到"
@@ -727,14 +895,21 @@ class Checker:
                 "code": res["code"],
             })
 
+        notes: List[str] = []
+        multi = len(self.config.cookies_list) > 1
+        for idx in sorted(self.month_days):
+            prefix = f"#{idx} " if multi else ""
+            notes.append(f"{prefix}本月签到 {self.month_days[idx]} 天")
+        if self.session_expired:
+            notes.append(f"{LogEmoji.WARNING} Cookie 已失效，请重新登录后更新 COOKIES")
+
         return {
             "title": title,
             "rows": rows,
             "success": success_count,
             "fail": fail_count,
             "repeat": repeat_count,
-            # 仅在会话失效时出现，日常成功推送不会多这一行
-            "note": f"{LogEmoji.WARNING} Cookie 已失效，请重新登录后更新 COOKIES" if self.session_expired else "",
+            "notes": notes,
         }
 
 
